@@ -4,6 +4,7 @@
 A deliberately chosen subset of the ideas in H.264 and HEVC, picked for what an ESP32-S3 can decode cheaply.
 
 - 16x16 macroblocks with 16x16, 16x8, 8x16 and 8x8 motion partitions; forward, backward and bidirectional prediction; merge and skip with 4 candidates
+- 32x32 blocks where four macroblocks share one motion
 - Quarter-pel luma with a multiplication-free 6-tap filter, 1/8-pel chroma
 - 4x4, 8x8 and 16x16 integer DCT, 12 intra modes, in-loop deblocking
 - Context-adaptive binary range coder with two-rate probabilities
@@ -23,7 +24,7 @@ a particular block costs on this CPU and this memory bus.
 Header (32 bytes), groups, seek index. Each group starts with an I frame (at most 240 frames), decodes on its own and
 carries the audio of the same time span: standard Opus packets, CELT-only, mono, 48 kHz, 20 ms. Groups store the number
 of their first frame and first audio packet, so sound and picture stay aligned after a seek or a damaged section.
-The four-byte signature is `ELV3` (third revision of the container). Field layout: `FileHeader` and `GroupHeader`
+The four-byte signature is `ELV4`, or `ELV3` if no frame uses 32x32 blocks; the decoder reads both. Field layout: `FileHeader` and `GroupHeader`
 in `decoder/elv_dec.h`. Sides are multiples of 16, up to 2048.
 
 ## Player
@@ -93,10 +94,30 @@ reference blocks (slower), removing bidirectional prediction (9% more bits for 4
 **Traps:** `ee.vldbc.8` does not advance its address register. SIMD stores silently ignore the low address bits.
 Raising the priority of our own DMA channel starves the panel. The panel does not accept a 25 Hz refresh reliably.
 
-**Larger blocks, looked at but not built:** in the 720 test frames, 33% of the picture lies in aligned 32x32 blocks that are
-skipped with identical motion, and 12% in 64x64 ones. Skipped macroblocks take only 6% of the bits and are already predicted in
-runs of 3.6 on average, and larger blocks do not reduce PSRAM traffic. 32x32 skip and merge might save 3-15% (an estimate,
-not a measurement); 64x64 does not look worth its cost.
+### 32x32 blocks
+Four macroblocks (2x2, aligned) can share one motion, sent once. The block is either skipped as a whole, or each of its
+macroblocks has a bit that tells whether a residual follows. Split motion, transforms and intra stay at 16x16. The decoder
+still works one 16-pixel row at a time: the lower half takes its motion from the row above, so the row buffers do not grow.
+Macroblocks at the right and bottom edge that do not fill a 32x32 block are coded one by one.
+
+The encoder first chooses the four macroblocks separately, then tries their motions and the merge candidates on all four
+(`encoder/block32.cpp`). Five scenes of 144 frames, with the limit on decoding time lifted (`-tick 100`) so that both sides
+have the same quality:
+
+| Scene | Bitrate at equal PSNR Y, `-q 22..28` | Instructions per frame, decoding core, `-q 22` |
+|---|---|---|
+| Quiet (60 s) | -5.4% | 1.74 M -> 1.54 M (-12%) |
+| 270 s | -2.7% | not run |
+| 390 s | -6.0% | 3.23 M -> 3.10 M (-4%) |
+| 452 s | -6.0% | not run |
+| Busy (540 s) | -2.7% | 4.94 M -> 4.86 M (-2%) |
+
+SSIM and VMAF give the same picture. With the usual limit, the encoder spends the saving on quality: the 720 test frames keep
+their size and gain 0.2 dB. Costs: 36% more encoder CPU time, 2.5 KB more internal RAM. The instructions were counted in the
+emulator; nothing here is timed on the board.
+
+A bit in the frame header tells whether 32x32 blocks are used. Files without them (`ELV3`, or `elvenc -b32 0`) decode as before.
+64x64 was not built: only 12% of the picture lies in blocks of that size with identical motion.
 
 ## Using the decoder in your own project
 `decoder/` is self-contained. Include `elv_dec.h`, add `elv_pie.S`, define `ELV_PIE`, and set `ELV_MAXW` to your widest
