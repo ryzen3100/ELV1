@@ -283,8 +283,8 @@ ELV_AI bool window_inside(int W, int H, int x, int y, int w, int h) {
 }
 
 // Fetch the window into the SIMD buffer. Reads may overrun the window end by up to 47 bytes (SLOT_PAD).
-ELV_FAST static void fetch_signed(const uint8_t* ref, int W, int H, int x, int y, int w, int h,
-                                  PixelWord* dst, PixelWord* tmp) {
+ELV_STAGE void fetch_signed(const uint8_t* ref, int W, int H, int x, int y, int w, int h,
+                            PixelWord* dst, PixelWord* tmp) {
   const uint8_t* src = ref + y * W + x;
   int src_stride = W;
   if (!window_inside(W, H, x, y, w, h)) {
@@ -470,11 +470,17 @@ ELV_FAST static void average_into(const PixelWord* src, int src_stride, PixelWor
 
 struct RefPic {
   const uint8_t* plane[3];  // Y, U, V
+  // For predictions with Parts = true: a picture, or a copy of the part of it that they read.
+  int W, H;                 // its luma size
+  int x, y;                 // its position in the picture (even numbers)
 };
 
-// Predict the three planes of a motion partition. x, y, w, h in luma pixels; strides in 32-bit words.
-ELV_FAST static void predict_part(const RefPic* refs, int W, int H, const MotionInfo& motion, int x,
-                                  int y, int w, int h, PixelWord* Y, int y_stride, PixelWord* U,
+// Predict the three planes of a motion partition. Position and size in luma pixels; strides in 32-bit words.
+// Parts: size and position of the pictures are in refs[]; else they are whole ones of frame_w x frame_h. A template
+// parameter, so that decoding without prefetch does not pay for loading them.
+template <bool Parts>
+ELV_FAST static void predict_part(const RefPic* refs, int frame_w, int frame_h, const MotionInfo& motion,
+                                  int frame_x, int frame_y, int w, int h, PixelWord* Y, int y_stride, PixelWord* U,
                                   PixelWord* V, int c_stride, Scratch& scratch) {
   const int first = motion.ref == REF_LIST1 ? 1 : 0;
   const int count = motion.ref == REF_BI ? 2 : 1;
@@ -482,6 +488,8 @@ ELV_FAST static void predict_part(const RefPic* refs, int W, int H, const Motion
     // For bidirectional, the second prediction goes to a temporary buffer, then is averaged with the first.
     const int list = first + i;
     const RefPic& ref = refs[list];
+    const int W = Parts ? ref.W : frame_w, H = Parts ? ref.H : frame_h;
+    const int x = Parts ? frame_x - ref.x : frame_x, y = Parts ? frame_y - ref.y : frame_y;
     const int mvx = motion.mv[list][0], mvy = motion.mv[list][1];
 
     mc_luma(ref.plane[0], W, H, x, y, mvx, mvy, w, h, i ? scratch.second : Y, i ? 4 : y_stride,
@@ -523,10 +531,14 @@ ELV_FAST static void copy_wide(const uint8_t* ref, int W, int H, int x, int y, i
 
 // Predict `count` adjacent 16x16 MBs with the same motion. Same result as predict_part for each, but the
 // setup is done once and full-pel references are copied in one piece. Strides are in bytes.
-ELV_STAGE void predict_run(const RefPic* refs, int W, int H, const MotionInfo& motion, int x, int y, int count,
-                                 uint8_t* Y, int y_stride, uint8_t* U, uint8_t* V, int c_stride, Scratch& scratch) {
+template <bool Parts>
+ELV_STAGE void predict_run(const RefPic* refs, int frame_w, int frame_h, const MotionInfo& motion, int frame_x,
+                           int frame_y, int count, uint8_t* Y, int y_stride, uint8_t* U, uint8_t* V, int c_stride,
+                           Scratch& scratch) {
   const int first = first_list(motion), last = last_list(motion);
   for (int list = first; list <= last; list++) {
+    const int W = Parts ? refs[list].W : frame_w, H = Parts ? refs[list].H : frame_h;
+    const int x = Parts ? frame_x - refs[list].x : frame_x, y = Parts ? frame_y - refs[list].y : frame_y;
     const int mvx = motion.mv[list][0], mvy = motion.mv[list][1];
     const bool average = list > first;
     PixelWord* const second = scratch.second;

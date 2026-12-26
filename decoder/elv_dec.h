@@ -12,6 +12,7 @@
 // Build options:
 //   ELV_PIE       : use the ESP32-S3 SIMD kernels (elv_pie.S)
 //   ELV_ROW_WORKER: work with two windows; filtering and writing decoded rows can go to the other core
+//   ELV_PREFETCH  : reference pixels can be copied to internal RAM ahead of use (Decoder::start_prefetch)
 #pragma once
 #include <stddef.h>
 
@@ -25,6 +26,11 @@
 #endif
 
 namespace elv {
+
+// Timing hook (test only): wraps the calls that read reference pixels.
+#ifndef ELV_PREDICT
+#define ELV_PREDICT(call) call
+#endif
 
 enum ProfileStage {
   STAGE_OTHER = 0,
@@ -237,10 +243,13 @@ ELV_AI int read_level(RangeDecoder& rc, Contexts& c, int cls, int scan_index, in
   return level;
 }
 
-// Read the block's coefficients into work.coef, scaled.
+// Read the block's coefficients into work.coef, scaled; or, if Queue, unscaled into the list `out`
+// (position | level << 8). Returns the end of the list.
 // max_x, max_y: largest column and row of nonzero coefficients, magnitude: sum of their absolute values
-ELV_AI void read_coefs(Work& work, Contexts& c, int cls, int log2n, const uint8_t* scan,
-                                int qstep, int& max_x, int& max_y, int& magnitude) {
+template <bool Queue>
+ELV_AI uint32_t* read_coefs(Work& work, Contexts& c, int cls, int log2n, int qstep, int& max_x, int& max_y,
+                            int& magnitude, uint32_t* out = 0) {
+  const uint8_t* scan = log2n == 2 ? SCAN4 : log2n == 3 ? SCAN8 : SCAN16;
   RangeDecoder rc = work.rc;  // local copy: keeps the fields in registers
   const int last = read_last_position(rc, c, cls, log2n);
 
@@ -261,8 +270,13 @@ ELV_AI void read_coefs(Work& work, Contexts& c, int cls, int log2n, const uint8_
     if (ELV_UNLIKELY(level > 8191)) level = 8191;  // prevents overflow on a corrupt stream
     int value = level * qstep;
     magnitude += value;
-    if (rc.bypass()) value = -value;
-    coef[position] = value;
+    if (Queue) {
+      if (rc.bypass()) level = -level;
+      *out++ = position | (uint32_t)level << 8;
+    } else {
+      if (rc.bypass()) value = -value;
+      coef[position] = value;
+    }
     if (x > max_x) max_x = x;
     if (y > max_y) max_y = y;
   }
@@ -270,6 +284,7 @@ ELV_AI void read_coefs(Work& work, Contexts& c, int cls, int log2n, const uint8_
   PixelWord* clear = (PixelWord*)levels;
   for (int i = (max_y * stride + max_x) >> 2; i >= 0; i--) *clear++ = 0;
   work.rc = rc;
+  return out;
 }
 
 // Read one transform block and add it to dst
@@ -278,8 +293,7 @@ ELV_STAGE void decode_residual(Work& work, Contexts& c, int cls, int qstep, uint
                                      int stride) {
   int max_x, max_y, magnitude;
   ELV_T(STAGE_COEFS);
-  read_coefs(work, c, cls, Log2N, Log2N == 2 ? SCAN4 : Log2N == 3 ? SCAN8 : SCAN16, qstep, max_x,
-             max_y, magnitude);
+  read_coefs<false>(work, c, cls, Log2N, qstep, max_x, max_y, magnitude);
   ELV_T(STAGE_IDCT);
   idct_add<(1 << Log2N)>(work.coef, max_x, max_y, magnitude, dst, stride);
   ELV_T(STAGE_OTHER);
@@ -341,6 +355,10 @@ ELV_AI void read_motion(Work& work, Contexts& c, MotionInfo* m, int stride, int 
 
 // ---- Macroblock decoding ------------------------------------------------------------------------
 
+#ifdef ELV_PREFETCH
+struct Prefetch;
+#endif
+
 // Constant for the whole frame
 struct FrameState {
   Work& work;
@@ -358,6 +376,10 @@ struct FrameState {
     MotionInfo motion;
     int mx, count;
   } run;
+
+#ifdef ELV_PREFETCH
+  Prefetch* prefetch;      // 0 = off
+#endif
 };
 
 struct Macroblock {
@@ -367,23 +389,52 @@ struct Macroblock {
   bool has_left, has_top, has_top_right;
   bool skip, intra;
   int tx;                // 0 = 16x16, 1 = 8x8, 2 = 4x4
+#ifdef ELV_PREFETCH
+  bool queued;           // the residual goes to the queue
+#endif
 };
 
-ELV_AI void predict_inter_block(FrameState& fs, Macroblock& mb, const MotionInfo& motion, int x,
-                                int y, int w, int h) {
+// Predict an MB with several motions. Merge blocks with the same motion: a large block is cheaper.
+template <bool Parts>
+ELV_AI void predict_split(FrameState& fs, const RefPic* refs, const Macroblock& mb) {
   const int S = fs.y_stride, C = fs.c_stride;
-  predict_part(fs.refs, fs.W, fs.H, motion, mb.mx * 16 + x, mb.my * 16 + y, w, h,
-               (PixelWord*)(mb.y + y * S + x), S / 4, (PixelWord*)(mb.u + y / 2 * C + x / 2),
-               (PixelWord*)(mb.v + y / 2 * C + x / 2), C / 4, fs.work.scratch);
+  auto predict_block = [&](const MotionInfo& motion, int x, int y, int w) __attribute__((always_inline)) {
+    ELV_PREDICT(predict_part<Parts>(refs, fs.W, fs.H, motion, mb.mx * 16 + x, mb.my * 16 + y, w, 8,
+                                    (PixelWord*)(mb.y + y * S + x), S / 4, (PixelWord*)(mb.u + y / 2 * C + x / 2),
+                                    (PixelWord*)(mb.v + y / 2 * C + x / 2), C / 4, fs.work.scratch));
+  };
+  for (int by = 0; by < 2; by++) {
+    const MotionInfo* row = mb.mi + by * fs.mi_stride;
+    if (same_motion(row[0], row[1])) {
+      predict_block(row[0], 0, by * 8, 16);
+    } else {
+      for (int bx = 0; bx < 2; bx++) predict_block(row[bx], bx * 8, by * 8, 8);
+    }
+  }
 }
+
+#ifdef ELV_PREFETCH
+}  // namespace elv
+#include "elv_prefetch.h"
+namespace elv {
+#endif
 
 // Predict the pending run. mb: any MB of the row
 ELV_AI void finish_run(FrameState& fs, const Macroblock& mb) {
   if (!fs.run.count) return;
+#ifdef ELV_PREFETCH
+  if (fs.prefetch) {
+    queue_run(fs, fs.run.motion, fs.run.mx, fs.run.count);
+    poll_fetcher(fs);
+    fs.run.count = 0;
+    return;
+  }
+#endif
   const int back = mb.mx - fs.run.mx;
   ELV_T(STAGE_MOTION);
-  predict_run(fs.refs, fs.W, fs.H, fs.run.motion, fs.run.mx * 16, mb.my * 16, fs.run.count, mb.y - back * 16,
-              fs.y_stride, mb.u - back * 8, mb.v - back * 8, fs.c_stride, fs.work.scratch);
+  ELV_PREDICT(predict_run<false>(fs.refs, fs.W, fs.H, fs.run.motion, fs.run.mx * 16, mb.my * 16, fs.run.count,
+                                 mb.y - back * 16, fs.y_stride, mb.u - back * 8, mb.v - back * 8, fs.c_stride,
+                                 fs.work.scratch));
   ELV_T(STAGE_OTHER);
   fs.run.count = 0;
 }
@@ -411,6 +462,9 @@ ELV_AI void decode_skip(FrameState& fs, Macroblock& mb) {
     fs.run.mx = mb.mx;
   }
   fs.run.count++;
+#ifdef ELV_PREFETCH
+  if (fs.prefetch && fs.run.count >= longest_run(motion)) finish_run(fs, mb);
+#endif
 }
 
 // Other inter MBs: read the motion and write the prediction into the window.
@@ -426,23 +480,37 @@ ELV_STAGE void decode_inter_prediction(FrameState& fs, Macroblock& mb) {
     whole = same_motion(m[0], m[1]) && same_motion(m[0], m[ms]) && same_motion(m[0], m[ms + 1]);
   }
   fs.uniform[mb.mx] = whole;
-
-  // Merge blocks with the same motion for prediction: a large block is cheaper.
+#ifdef ELV_PREFETCH
+  if (fs.prefetch) {
+    if (whole) queue_run(fs, m[0], mb.mx, 1);
+    else queue_split(fs, mb);
+    reserve_residual(fs);
+    mb.queued = true;
+    return;
+  }
+#endif
   ELV_T(STAGE_MOTION);
   if (whole) {
-    predict_run(fs.refs, fs.W, fs.H, m[0], mb.mx * 16, mb.my * 16, 1, mb.y, fs.y_stride, mb.u, mb.v, fs.c_stride,
-                fs.work.scratch);
+    ELV_PREDICT(predict_run<false>(fs.refs, fs.W, fs.H, m[0], mb.mx * 16, mb.my * 16, 1, mb.y, fs.y_stride, mb.u, mb.v,
+                                   fs.c_stride, fs.work.scratch));
   } else {
-    for (int by = 0; by < 2; by++) {
-      const MotionInfo* row = m + by * ms;
-      if (same_motion(row[0], row[1])) {
-        predict_inter_block(fs, mb, row[0], 0, by * 8, 16, 8);
-      } else {
-        for (int bx = 0; bx < 2; bx++) predict_inter_block(fs, mb, row[bx], bx * 8, by * 8, 8, 8);
-      }
-    }
+    predict_split<false>(fs, fs.refs, mb);
   }
   ELV_T(STAGE_OTHER);
+}
+
+// Read a transform block of the MB. Its residual is added to dst, or queued with the MB's prediction.
+template <int Log2N>
+ELV_AI void decode_block(FrameState& fs, const Macroblock& mb, int cls, int plane, int x, int y) {
+#ifdef ELV_PREFETCH
+  if (mb.queued) {
+    queue_residual<Log2N>(fs, cls, plane, x, y);
+    return;
+  }
+#endif
+  const int stride = plane ? fs.c_stride : fs.y_stride;
+  uint8_t* dst = plane == 0 ? mb.y : plane == 1 ? mb.u : mb.v;
+  decode_residual<Log2N>(fs.work, fs.c, cls, fs.qstep, dst + y * stride + x, stride);
 }
 
 // Read the intra mode and predict the luma block. (bx, by): 4x4 position in the MB, n4: size in 4x4 units
@@ -466,15 +534,13 @@ ELV_STAGE void decode_intra_luma(FrameState& fs, Macroblock& mb, int bx, int by,
 
 // Luma prediction (if intra) and residual. Returns: one "has residual" bit per 8x8.
 ELV_STAGE int decode_luma(FrameState& fs, Macroblock& mb) {
-  Work& work = fs.work;
   RangeDecoder& rc = fs.rc;
   Contexts& c = fs.c;
-  const int S = fs.y_stride;
 
   if (mb.tx == 0) {
     if (mb.intra) decode_intra_luma(fs, mb, 0, 0, 4, 4);
     if (!rc.bit(c.cbf_luma[0])) return 0;
-    decode_residual<4>(work, c, CLASS_LUMA16, fs.qstep, mb.y, S);
+    decode_block<4>(fs, mb, CLASS_LUMA16, 0, 0, 0);
     return 15;
   }
 
@@ -484,7 +550,7 @@ ELV_STAGE int decode_luma(FrameState& fs, Macroblock& mb) {
     if (mb.tx == 1) {
       if (mb.intra) decode_intra_luma(fs, mb, bx, by, 2, 3);
       if (rc.bit(c.cbf_luma[1])) {
-        decode_residual<3>(work, c, CLASS_LUMA8, fs.qstep, mb.y + by * 4 * S + bx * 4, S);
+        decode_block<3>(fs, mb, CLASS_LUMA8, 0, bx * 4, by * 4);
         coded |= 1 << b;
       }
     } else {
@@ -493,8 +559,7 @@ ELV_STAGE int decode_luma(FrameState& fs, Macroblock& mb) {
       for (int k = 0; k < 4; k++) {
         const int x4 = bx + (k & 1), y4 = by + (k >> 1);
         if (mb.intra) decode_intra_luma(fs, mb, x4, y4, 1, 2);
-        if (any && rc.bit(c.cbf_luma[3]))
-          decode_residual<2>(work, c, CLASS_LUMA4, fs.qstep, mb.y + y4 * 4 * S + x4 * 4, S);
+        if (any && rc.bit(c.cbf_luma[3])) decode_block<2>(fs, mb, CLASS_LUMA4, 0, x4 * 4, y4 * 4);
       }
     }
   }
@@ -522,7 +587,7 @@ ELV_STAGE void decode_chroma(FrameState& fs, Macroblock& mb, bool luma_coded) {
       ELV_T(STAGE_OTHER);
     }
     const int coded = rc.bit(c.cbf_chroma[plane][coded_before]);
-    if (coded) decode_residual<3>(work, c, CLASS_CHROMA, fs.qstep, dst, C);
+    if (coded) decode_block<3>(fs, mb, CLASS_CHROMA, 1 + plane, 0, 0);
     coded_before = plane ? 0 : coded_before + coded;
   }
 }
@@ -532,9 +597,15 @@ ELV_STAGE void decode_coded_macroblock(FrameState& fs, Macroblock& mb) {
   RangeDecoder& rc = fs.rc;
   Contexts& c = fs.c;
   const int ms = fs.mi_stride;
+#ifdef ELV_PREFETCH
+  mb.queued = false;
+#endif
   if (!mb.intra) {
     decode_inter_prediction(fs, mb);
   } else {
+#ifdef ELV_PREFETCH
+    if (fs.prefetch) drain(fs);  // intra prediction reads the pixels on the left
+#endif
     for (int i = 0; i < 4; i++) mb.mi[(i >> 1) * ms + (i & 1)].ref = REF_INTRA;
   }
   mb.tx = rc.bit(c.tx_size[mb.intra][0]) ? 1 + rc.bit(c.tx_size[mb.intra][1]) : 0;
@@ -545,6 +616,9 @@ ELV_STAGE void decode_coded_macroblock(FrameState& fs, Macroblock& mb) {
     mb.mi[(i >> 1) * ms + (i & 1)].residual =
         (coded >> i & 1) ? (mb.tx == 0 ? RESIDUAL_TX16 : RESIDUAL_CODED) : RESIDUAL_NONE;
   }
+#ifdef ELV_PREFETCH
+  if (mb.queued) poll_fetcher(fs);
+#endif
 }
 
 ELV_AI void decode_macroblock(FrameState& fs, Macroblock& mb) {
@@ -602,10 +676,16 @@ struct Decoder {
   Work* w;
   uint8_t* slot[NREF];
   RowWorker worker;  // if worker.post = 0, decode() finishes the rows itself
+#ifdef ELV_PREFETCH
+  Prefetch* prefetch;  // 0 = off; set by start_prefetch()
+#endif
 
   void init(Work* work, int W, int H, uint8_t* const* slots) {
     w = work;
     worker = RowWorker();
+#ifdef ELV_PREFETCH
+    prefetch = 0;
+#endif
     w->W = W;
     w->H = H;
     w->mbw = W >> 4;
@@ -614,6 +694,15 @@ struct Decoder {
     for (int i = 0; i < 256; i++) w->coef[i] = 0;
     for (uint8_t& level : w->levels) level = 0;
   }
+
+#ifdef ELV_PREFETCH
+  // Read reference pixels through `fetcher` from the next frame on. The frame slots must be up to date in PSRAM:
+  // what the CPU wrote has to be written back from the cache. Stays off if the width is not a multiple of 32.
+  void start_prefetch(Prefetch* memory, const RefFetcher& fetcher) {
+    memory->fetcher = fetcher;
+    prefetch = w->W % 32 ? 0 : memory;
+  }
+#endif
 
   // Read only the frame header (HDR bytes):
   //   0-2 size | 3 type (2 bit), filter strength (3 bit) | 4 qp | 5 two reference slots (4+4 bit)
@@ -713,12 +802,18 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
     refs[i].plane[0] = base;
     refs[i].plane[1] = base + W * H;
     refs[i].plane[2] = base + W * H * 5 / 4;
+#ifdef ELV_PREFETCH
+    refs[i].W = W;
+    refs[i].H = H;
+    refs[i].x = refs[i].y = 0;
+#endif
   }
-  FrameState fs = {work,   work.rc, work.contexts[f.type > FRAME_B ? FRAME_B : f.type],
-                   refs,   f.type,  QSTEP[f.qp],
-                   W,      H,       mbw,
-                   mi_stride, W,    W / 2,
-                   0,      {}};
+  FrameState fs = {work, work.rc, work.contexts[f.type > FRAME_B ? FRAME_B : f.type],
+                   refs, f.type, QSTEP[f.qp], W, H, mbw, mi_stride, W, W / 2};
+#ifdef ELV_PREFETCH
+  fs.prefetch = f.type == FRAME_I ? 0 : prefetch;
+  if (fs.prefetch) start_frame(*fs.prefetch);
+#endif
 
   // No neighbors above or left of the frame
   for (int i = 0; i < mi_stride; i++)
@@ -734,6 +829,10 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
     uint8_t* U = (uint8_t*)window.U + 4 * fs.c_stride;
     uint8_t* V = (uint8_t*)window.V + 4 * fs.c_stride;
     const bool has_top = my > 0;
+
+#ifdef ELV_PREFETCH
+    if (fs.prefetch) start_row(*fs.prefetch, my, &window.mi[1][1], Y, U, V);
+#endif
 
     work.skip_left = work.intra_left = 0;
     for (int i = 0; i < 4; i++) work.mode_left[i] = MODE_DC;
@@ -751,6 +850,9 @@ ELV_FAST inline FrameInfo Decoder::decode(const uint8_t* data, uint32_t availabl
       decode_macroblock(fs, mb);
       if (mx + 1 == mbw) finish_run(fs, mb);
     }
+#ifdef ELV_PREFETCH
+    if (fs.prefetch) drain(fs);
+#endif
 
     // Save the unfiltered last row for the next row's intra prediction, then filter.
     for (int plane = 0; plane < 3; plane++) {

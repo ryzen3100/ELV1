@@ -10,6 +10,9 @@
 #define ELV_ROW_WORKER
 #endif
 #include "elv_dec.h"
+#ifdef ELV_PREFETCH
+#include "late_fetcher.h"
+#endif
 #include "pie_host.h"
 
 static elv::Decoder decoder;
@@ -44,6 +47,9 @@ int main(int argc, char** argv) {
   uint8_t* slots[elv::NREF];
   for (auto& slot : slots) slot = (uint8_t*)aligned_alloc(64, (elv::slot_bytes(W, H) + 63) & ~63);
   decoder.init(&work, W, H, slots);
+#ifdef ELV_PREFETCH
+  late_fetcher::start(decoder);
+#endif
 #ifdef LATE
   decoder.worker.post = late_post;
   decoder.worker.wait = late_wait;
@@ -61,4 +67,7 @@ int main(int argc, char** argv) {
     printf("%08x %lu %lu %lu\n", hash, (unsigned long)pie::instructions, (unsigned long)pie::cycles,
            (unsigned long)pie::calls);
   }
+#ifdef ELV_PREFETCH
+  late_fetcher::print_statistics(frame_count);
+#endif
 }

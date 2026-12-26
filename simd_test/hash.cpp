@@ -2,6 +2,9 @@
 //
 //   hash input.elv
 #include "elv_dec.h"
+#ifdef ELV_PREFETCH
+#include "late_fetcher.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +27,9 @@ int main(int argc, char** argv) {
   uint8_t* slots[elv::NREF];
   for (auto& slot : slots) slot = (uint8_t*)aligned_alloc(64, (elv::slot_bytes(W, H) + 63) & ~63);
   decoder.init(&work, W, H, slots);
+#ifdef ELV_PREFETCH
+  late_fetcher::start(decoder);
+#endif
 
   const uint8_t* data = &file[elv::FILE_HDR];
   for (int i = 0; i < frame_count; i++) {
@@ -35,4 +41,7 @@ int main(int argc, char** argv) {
     for (int k = 0; k < frame_words; k++) hash = hash * 31 + words[k];
     printf("%08x\n", hash);
   }
+#ifdef ELV_PREFETCH
+  late_fetcher::print_statistics(frame_count);
+#endif
 }

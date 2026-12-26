@@ -9,6 +9,9 @@
 #define ELV_PIE
 #endif
 #include "elv_dec.h"
+#ifdef ELV_PREFETCH
+#include "late_fetcher.h"
+#endif
 #ifdef PIEF
 #include "pie_host.h"
 #endif
@@ -53,6 +56,9 @@ int main(int argc, char** argv) {
     }
     elv::Decoder decoder;
     decoder.init(&work, W, H, slots);
+#ifdef ELV_PREFETCH
+    late_fetcher::start(decoder);
+#endif
 
     size_t pos = elv::FILE_HDR;
     for (int k = 0; k < frames_per_run && pos < file.size(); k++) {
