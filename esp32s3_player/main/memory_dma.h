@@ -12,7 +12,8 @@
 #include "esp_private/gdma.h"
 #include "hal/dma_types.h"
 
-class MemoryDma {
+// A pair of DMA channels that copies memory to memory
+class DmaChannelPair {
  public:
   // No priority is set: the panel's own DMA channel is at priority 0; outranking it starves the screen.
   void init() {
@@ -38,6 +39,25 @@ class MemoryDma {
       ESP_ERROR_CHECK(gdma_apply_strategy(channel, &strategy));
     }
   }
+
+ protected:
+  void IRAM_ATTR run(dma_descriptor_t* in, dma_descriptor_t* out) {
+    __sync_synchronize();
+    gdma_start(rx_, (intptr_t)out);
+    gdma_start(tx_, (intptr_t)in);
+  }
+  static void IRAM_ATTR set(dma_descriptor_t& descriptor, uint8_t* buffer, uint32_t bytes) {
+    descriptor.dw0.size = descriptor.dw0.length = bytes;
+    descriptor.dw0.suc_eof = descriptor.dw0.err_eof = 0;
+    descriptor.dw0.owner = DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
+    descriptor.buffer = buffer;
+    descriptor.next = nullptr;
+  }
+  gdma_channel_handle_t tx_ = nullptr, rx_ = nullptr;
+};
+
+class MemoryDma : public DmaChannelPair {
+ public:
   // Queue copies, then start them together. When writing to PSRAM, dst and n are multiples of 64.
   void IRAM_ATTR add(void* dst, const void* src, uint32_t n) {
     for (uint32_t offset = 0; offset < n; count_++) {
@@ -56,9 +76,7 @@ class MemoryDma {
     in_[count_ - 1].dw0.suc_eof = 1;
     last_ = &out_[count_ - 1];
     count_ = 0;
-    __sync_synchronize();
-    gdma_start(rx_, (intptr_t)out_);
-    gdma_start(tx_, (intptr_t)in_);
+    run(in_, out_);
   }
   void IRAM_ATTR wait() const {
     while (last_ && last_->dw0.owner == DMA_DESCRIPTOR_BUFFER_OWNER_DMA) {}
@@ -66,14 +84,6 @@ class MemoryDma {
 
  private:
   enum { MAX_DESCRIPTORS = 12, MAX_PART = 4032 };
-  static void IRAM_ATTR set(dma_descriptor_t& descriptor, uint8_t* buffer, uint32_t bytes) {
-    descriptor.dw0.size = descriptor.dw0.length = bytes;
-    descriptor.dw0.suc_eof = descriptor.dw0.err_eof = 0;
-    descriptor.dw0.owner = DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
-    descriptor.buffer = buffer;
-    descriptor.next = nullptr;
-  }
-  gdma_channel_handle_t tx_ = nullptr, rx_ = nullptr;
   dma_descriptor_t in_[MAX_DESCRIPTORS], out_[MAX_DESCRIPTORS];
   volatile dma_descriptor_t* volatile last_ = nullptr;
   int count_ = 0;
