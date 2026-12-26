@@ -39,18 +39,19 @@ Identical hashes only show that scalar and SIMD agree. To see whether a change a
 
 ## Architecture
 
-**The decoder is shared source, not a library.** `decoder/elv.h` holds the bitstream constants and all arithmetic that encoder and decoder must compute bit-exactly (motion compensation, inverse DCT, intra prediction, deblocking, MV prediction). `decoder/elv_dec.h` adds parsing and the `Decoder` class. The encoder, `elvdec.cpp`, the tests and both firmware projects include these headers directly.
+**The decoder is shared source, not a library.** `decoder/elv.h` holds the bitstream constants and includes all arithmetic that encoder and decoder must compute bit-exactly: `elv_motion.h` (motion compensation, SIMD declarations), `elv_idct.h`, `elv_intra.h`, `elv_deblock.h`, `elv_mvpred.h`. `decoder/elv_dec.h` adds parsing and the `Decoder` class. The encoder, `elvdec.cpp`, the tests and both firmware projects include these headers directly.
 
-- Changing arithmetic in `elv.h` changes the bitstream: existing files, including `sample/`, stop decoding correctly.
+- Changing arithmetic in these headers changes the bitstream: existing files, including `sample/`, stop decoding correctly.
 - The syntax writers in `encoder/syntax.h` mirror the readers in `elv_dec.h`; change both together.
+- Keep `ELV_STAGE` functions out of line: if GCC merges them, the decoder gets about 10% slower on the chip.
 - The decoder must stay free of heap, floating point, division and libc.
 - Compile-time switches: `ELV_PIE` (SIMD kernels), `ELV_ROW_WORKER` (deblocking and frame writes on the other core), `ELV_MAXW` (sizes `Work`, which lives in internal RAM).
 
-**SIMD kernels.** `decoder/elv_pie.S` is generated; edit `simd_test/gen_pie.py` and run `cd decoder && python3 ../simd_test/gen_pie.py`. A new or changed kernel touches its declaration in `elv.h`, the host shim in `simd_test/pie_host.h`, and possibly the interpreter in `simd_test/pie_sim.h` if it uses a new instruction. `esp32s3_player/main/yuv_rgb565.S` is separate from the generator.
+**SIMD kernels.** `decoder/elv_pie.S` is generated; edit `simd_test/gen_pie.py` and run `cd decoder && python3 ../simd_test/gen_pie.py`. A new or changed kernel touches its declaration in `elv_motion.h`, the host shim in `simd_test/pie_host.h`, and possibly the interpreter in `simd_test/pie_sim.h` if it uses a new instruction. `esp32s3_player/main/yuv_rgb565.S` is separate from the generator.
 
 **The encoder models the chip.** Decisions minimise `distortion + λ·bits + μ·cycles`. The cycle model in `encoder/cost_model.h` was fitted to timings on the board, with deblocking costed at zero because it runs on the other core. `gop.cpp` also simulates the player's frame queue, picks the quality of each frame so that none arrives late, and re-encodes what misses. `EFFORT` in `frame_encoder.cpp` sets how thoroughly each frame type is searched. Judge changes by worst single frames too, not only by averages: these hid visible blocks before. The module list is at the top of `elvenc.cpp`. A change to decoder speed or to how work is split between the cores can make this model stale. Encoder output must not depend on the thread count.
 
-**Player** (`esp32s3_player/main/main.cpp`; the task list is at the top of the file). Core 1 decodes into macroblock rows in internal RAM; core 0 deblocks, writes to PSRAM by DMA, and converts YUV to RGB straight into the panel's bounce buffers. There is no RGB framebuffer. `linker.lf` places whole files (`decode`, `ui`, `elv_pie`, `yuv_rgb565`) in internal RAM, so hot code belongs in those files; running the decoder from flash roughly doubles decode time in heavy scenes. The bench project does not use this placement or DMA, so its timings are slower than the player's.
+**Player** (`esp32s3_player/main/`; tasks and their files are listed at the top of `main.cpp`, shared state is in `player.h`). Core 1 decodes into macroblock rows in internal RAM; core 0 deblocks, writes to PSRAM by DMA, and converts YUV to RGB straight into the panel's bounce buffers. There is no RGB framebuffer. `linker.lf` places whole files (`decode`, `ui`, `elv_pie`, `yuv_rgb565`) in internal RAM, so hot code belongs in those files; running the decoder from flash roughly doubles decode time in heavy scenes. The bench project does not use this placement or DMA, so its timings are slower than the player's.
 
 **Audio.** `esp32s3_bench/components/elv_audio` is a fixed-point, CELT-only decoder trimmed from libopus (BSD license) and is also used by the player through `EXTRA_COMPONENT_DIRS`. `audio_enc/elvaenc.c` produces the `.ela` packets that `elvenc -audio` interleaves into the `.elv`. `audio_enc/cmpa.c` compares the trimmed decoder with full libopus.
 
