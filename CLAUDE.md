@@ -11,12 +11,10 @@ PC tools (Linux/macOS, SSE2 or NEON):
 ```sh
 make -C encoder                                   # elvenc, elvdec
 tools/encode.sh movie.mp4 FILM.ELV [quality]      # full conversion; needs ffmpeg and libopus
-encoder/elvenc in.y4m -q 22 -o out.elv            # sides must be multiples of 16; options: parse_options() in elvenc.cpp
+encoder/elvenc in.y4m -q 22 -o out.elv            # sides must be multiples of 16; options: encoder/options.cpp
 encoder/elvdec out.elv in.y4m [out.y4m [out.ela]] # decode and print PSNR against the original
 python3 tools/compare.py source.mov [work_dir]    # rate-distortion comparison with x264/x265
 ```
-
-The `encoder/Makefile` rules do not list the `decoder/` headers as dependencies: after editing those, use `make -B -C encoder`.
 
 Firmware (ESP-IDF 5.5): `cd esp32s3_player && idf.py build flash monitor`. Same for `esp32s3_bench`, which reads the sample from flash partitions; `docs/DESIGN.md` has the `parttool.py` commands and the expected picture hash.
 
@@ -41,16 +39,16 @@ Identical hashes only show that scalar and SIMD agree. To see whether a change a
 
 ## Architecture
 
-**The decoder is shared source, not a library.** `decoder/elv.h` holds the bitstream constants and all arithmetic that encoder and decoder must compute bit-exactly (motion compensation, inverse DCT, intra prediction, deblocking, MV prediction). `decoder/elv_dec.h` adds parsing and the `Decoder` class. `elvenc.cpp`, `elvdec.cpp`, the tests and both firmware projects include these headers directly.
+**The decoder is shared source, not a library.** `decoder/elv.h` holds the bitstream constants and all arithmetic that encoder and decoder must compute bit-exactly (motion compensation, inverse DCT, intra prediction, deblocking, MV prediction). `decoder/elv_dec.h` adds parsing and the `Decoder` class. The encoder, `elvdec.cpp`, the tests and both firmware projects include these headers directly.
 
 - Changing arithmetic in `elv.h` changes the bitstream: existing files, including `sample/`, stop decoding correctly.
-- The syntax writers in section 3 of `elvenc.cpp` mirror the readers in `elv_dec.h`; change both together.
+- The syntax writers in `encoder/syntax.h` mirror the readers in `elv_dec.h`; change both together.
 - The decoder must stay free of heap, floating point, division and libc.
 - Compile-time switches: `ELV_PIE` (SIMD kernels), `ELV_ROW_WORKER` (deblocking and frame writes on the other core), `ELV_MAXW` (sizes `Work`, which lives in internal RAM).
 
 **SIMD kernels.** `decoder/elv_pie.S` is generated; edit `simd_test/gen_pie.py` and run `cd decoder && python3 ../simd_test/gen_pie.py`. A new or changed kernel touches its declaration in `elv.h`, the host shim in `simd_test/pie_host.h`, and possibly the interpreter in `simd_test/pie_sim.h` if it uses a new instruction. `esp32s3_player/main/yuv_rgb565.S` is separate from the generator.
 
-**The encoder models the chip.** Decisions minimise `distortion + λ·bits + μ·cycles`. The cycle model in `encoder/cost.inc` was fitted to timings on the board, with deblocking costed at zero because it runs on the other core. The encoder also simulates the player's frame queue and re-encodes groups that would arrive late. A change to decoder speed or to how work is split between the cores can make this model stale. Encoder output must not depend on the thread count.
+**The encoder models the chip.** Decisions minimise `distortion + λ·bits + μ·cycles`. The cycle model in `encoder/cost_model.h` was fitted to timings on the board, with deblocking costed at zero because it runs on the other core. `gop.cpp` also simulates the player's frame queue, picks the quality of each frame so that none arrives late, and re-encodes what misses. `EFFORT` in `frame_encoder.cpp` sets how thoroughly each frame type is searched. Judge changes by worst single frames too, not only by averages: these hid visible blocks before. The module list is at the top of `elvenc.cpp`. A change to decoder speed or to how work is split between the cores can make this model stale. Encoder output must not depend on the thread count.
 
 **Player** (`esp32s3_player/main/main.cpp`; the task list is at the top of the file). Core 1 decodes into macroblock rows in internal RAM; core 0 deblocks, writes to PSRAM by DMA, and converts YUV to RGB straight into the panel's bounce buffers. There is no RGB framebuffer. `linker.lf` places whole files (`decode`, `ui`, `elv_pie`, `yuv_rgb565`) in internal RAM, so hot code belongs in those files; running the decoder from flash roughly doubles decode time in heavy scenes. The bench project does not use this placement or DMA, so its timings are slower than the player's.
 
