@@ -149,6 +149,7 @@ More in [docs/DESIGN.md](docs/DESIGN.md), including what we tried and dropped, a
 | [`tools/`](tools) | Conversion script and the H.264/H.265 comparison |
 | [`esp32s3_player/`](esp32s3_player) | Film player for the board |
 | [`esp32s3_bench/`](esp32s3_bench), [`simd_test/`](simd_test) | On-board benchmark, SIMD simulator, fuzzer |
+| [`esp32s3_prefetch_test/`](esp32s3_prefetch_test) | On-board timing test for the optional reference prefetch |
 
 Tried it on another board? [Open an issue](https://github.com/emresurucu/ELV1/issues) with your results.
 

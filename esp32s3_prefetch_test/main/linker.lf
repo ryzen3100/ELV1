@@ -1,0 +1,6 @@
+# As in esp32s3_player/main/linker.lf
+[mapping:elv1_prefetch_test]
+archive: libmain.a
+entries:
+    decode (noflash)
+    elv_pie (noflash)

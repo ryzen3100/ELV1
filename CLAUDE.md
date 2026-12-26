@@ -33,6 +33,7 @@ cmp /tmp/a /tmp/b && echo identical
 `pietest` takes about 30 s on the sample. Build variants:
 
 - `pietest.cpp` with `-DLATE`: the `ELV_ROW_WORKER` path, with rows finished as late as allowed. Output must match too.
+- any of them with `-DELV_PREFETCH`: the reference prefetch, with a worst-case stand-in for the DMA. Output must match too.
 - `fuzz.cpp` with `-fsanitize=address`: corrupt streams through the scalar decoder; add `-DPIEF` for the SIMD path (much slower, use fewer runs). Usage `fuzz input.elv seed runs`; the input must be 480x272, so the bundled sample does not work.
 
 Identical hashes only show that scalar and SIMD agree. To see whether a change altered decoding itself, compare `hash` output from before and after it.
@@ -45,7 +46,7 @@ Identical hashes only show that scalar and SIMD agree. To see whether a change a
 - The syntax writers in `encoder/syntax.h` mirror the readers in `elv_dec.h`; change both together.
 - Keep `ELV_STAGE` functions out of line: if GCC merges them, the decoder gets about 10% slower on the chip.
 - The decoder must stay free of heap, floating point, division and libc.
-- Compile-time switches: `ELV_PIE` (SIMD kernels), `ELV_ROW_WORKER` (deblocking and frame writes on the other core), `ELV_MAXW` (sizes `Work`, which lives in internal RAM).
+- Compile-time switches: `ELV_PIE` (SIMD kernels), `ELV_ROW_WORKER` (deblocking and frame writes on the other core), `ELV_PREFETCH` (reference pixels copied to internal RAM ahead of use, `elv_prefetch.h`; off in the player until timed with `esp32s3_prefetch_test`), `ELV_MAXW` (sizes `Work`, which lives in internal RAM).
 
 **SIMD kernels.** `decoder/elv_pie.S` is generated; edit `simd_test/gen_pie.py` and run `cd decoder && python3 ../simd_test/gen_pie.py`. A new or changed kernel touches its declaration in `elv_motion.h`, the host shim in `simd_test/pie_host.h`, and possibly the interpreter in `simd_test/pie_sim.h` if it uses a new instruction. `esp32s3_player/main/yuv_rgb565.S` is separate from the generator.
 
